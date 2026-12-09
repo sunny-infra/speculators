@@ -1,0 +1,120 @@
+diff --git a/hs_connectors/src/hs_connectors/mooncake_store.py b/hs_connectors/src/hs_connectors/mooncake_store.py
+index d8927b2..ab0d080 100644
+--- a/hs_connectors/src/hs_connectors/mooncake_store.py
++++ b/hs_connectors/src/hs_connectors/mooncake_store.py
+@@ -18,6 +18,8 @@ from math import prod
+ from typing import Any
+ 
+ import torch
++from safetensors.torch import load as safetensors_load
++from safetensors.torch import save as safetensors_save
+ 
+ from hs_connectors.device import ensure_accelerator_context
+ 
+@@ -214,61 +216,16 @@ class MooncakeHiddenStatesStore:
+     def put_sample(
+         self, transfer_manifest: dict[str, Any], tensors: dict[str, torch.Tensor]
+     ) -> None:
+-        """Publish ``tensors``, which may live on the accelerator.
+-
+-        The transfer manifest supplies the packed byte layout shared with the
+-        consumer.
+-
+-        Device tensors are copied into the pinned staging buffer on the current
+-        stream, so callers can pick the stream the DtoH copy runs on.
+-        """
+-        tensor_spec = transfer_manifest["tensors"]
+-        total_bytes = transfer_manifest["metadata"]["total_aligned_bytes"]
+-
+-        expected_names = set(tensor_spec)
+-        actual_names = set(tensors)
+-        if actual_names != expected_names:
+-            raise MooncakeIntegrityError(
+-                "Producer tensor names do not match manifest: "
+-                f"expected={sorted(expected_names)}, actual={sorted(actual_names)}"
+-            )
+-
+-        for name, spec in tensor_spec.items():
+-            tensor = tensors[name]
+-            expected_shape = tuple(spec["shape"])
+-            if tuple(tensor.shape) != expected_shape:
+-                raise MooncakeIntegrityError(
+-                    f"Producer tensor {name!r} shape {tuple(tensor.shape)} does not "
+-                    f"match manifest shape {expected_shape}"
+-                )
+-
+-            expected_dtype = _parse_dtype(
+-                transfer_manifest["handle"], name, spec["dtype"]
+-            )
+-            if tensor.dtype != expected_dtype:
+-                raise MooncakeIntegrityError(
+-                    f"Producer tensor {name!r} dtype {tensor.dtype} does not "
+-                    f"match manifest dtype {expected_dtype}"
+-                )
+-
+-            actual_nbytes = tensor.numel() * tensor.element_size()
+-            if actual_nbytes != spec["nbytes"]:
+-                raise MooncakeIntegrityError(
+-                    f"Producer tensor {name!r} has {actual_nbytes} bytes, but the "
+-                    f"manifest reserves {spec['nbytes']}"
+-                )
+-
++        """Publish tensors as one Mooncake bytes object."""
++        payload = {
++            name: tensor.detach().cpu().contiguous()
++            for name, tensor in tensors.items()
++        }
++        serialized = safetensors_save(payload)
+         store = self._require_store()
+-        staging = self._staging_buffer("put", total_bytes)
+-
+-        for name, spec in tensor_spec.items():
+-            tensor = tensors[name]
+-            region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
+-            region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+-
+         handle = transfer_manifest["handle"]
+-        result = store.put_from(handle, staging.data_ptr(), total_bytes)
+-        _check_store_result("put_from", handle, result)
++        result = store.put(handle, serialized)
++        _check_store_result("put", handle, result)
+ 
+     def put_error(self, transfer_manifest: dict[str, Any], error: str) -> None:
+         """Publish a small terminal marker so consumers fail fast and can retry."""
+@@ -302,30 +259,18 @@ class MooncakeHiddenStatesStore:
+         timeout: float = 120.0,
+         poll_interval: float = 0.05,
+     ) -> dict[str, torch.Tensor]:
+-        """Wait for and decode a sample described by ``transfer_manifest``.
+-
+-        Mooncake contains only the packed tensor bytes. The manifest returned
+-        by vLLM supplies the layout needed to reconstruct each tensor.
+-        """
+-
++        """Wait for and load one Mooncake bytes object."""
+         if (manifest_version := transfer_manifest.get("version", 0)) != VERSION:
+             raise MooncakeIntegrityError(
+-                f"Mooncake manifest version {manifest_version} didn't match "
++                f"Mooncake manifest version {manifest_version} did not match "
+                 f"local version {VERSION}"
+-                f"Transfer manifest: {transfer_manifest}\n"
+             )
+-
+         self._wait_for(transfer_manifest, timeout, poll_interval)
+-
+         handle = transfer_manifest["handle"]
+-        tensor_specs = transfer_manifest["tensors"]
+-        expected_payload_size = transfer_manifest["metadata"]["total_aligned_bytes"]
+-        staging_tensor = self._read_from_store(handle, expected_payload_size)
+-
+-        return {
+-            name: self._extract_tensor(handle, name, staging_tensor, spec)
+-            for name, spec in tensor_specs.items()
+-        }
++        serialized = self._require_store().get(handle)
++        if not serialized:
++            raise MooncakeIntegrityError(f"Mooncake object unavailable for {handle}")
++        return safetensors_load(serialized)
+ 
+     def _read_from_store(self, key, expected_payload_size: int = 0):
+         """Read one raw Mooncake object into the registered get buffer."""
